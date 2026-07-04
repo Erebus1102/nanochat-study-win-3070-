@@ -117,7 +117,12 @@ for name, fallback, source in [
         print0(f"Using {name}={arg_val}")
 
 orig_model = model
-model = torch.compile(model, dynamic=False)
+# torch.compile requires Triton which is not available on Windows
+try:
+    import triton
+    model = torch.compile(model, dynamic=False)
+except ImportError:
+    print0("WARNING: Triton not available, skipping torch.compile (expected on Windows/Mac)")
 depth = model.config.n_layer
 num_flops_per_token = model.estimate_flops()
 tokens_per_fwdbwd = args.device_batch_size * args.max_seq_len # tokens per iteration for a single rank
@@ -213,11 +218,14 @@ def sft_data_generator_bos_bestfit(split, buffer_size=100):
         while len(conv_buffer) < buffer_size:
             conversation = dataset[cursor]
             ids, mask = tokenizer.render_conversation(conversation)
-            conv_buffer.append((ids, mask))
             cursor += ddp_world_size
             if cursor >= dataset_size:
                 cursor = cursor % dataset_size
                 epoch += 1
+            if sum(mask) == 0 or len(ids) > row_capacity:
+                # Skip: zero trainable tokens (causes NaN) or too long to ever fit in a row
+                continue
+            conv_buffer.append((ids, mask))
                 # Note: last_step is now triggered based on consumption, not fetching
 
     while True:
@@ -267,20 +275,16 @@ def sft_data_generator_bos_bestfit(split, buffer_size=100):
             rows.append(row[:row_capacity])
             mask_rows.append(mask_row[:row_capacity])
 
-        # Stopping condition to respect num_iterations, if given
         it += 1
-        if 0 < args.num_iterations <= it and split == "train":
-            last_step = True
-
         # Update progress tracking (based on consumed, not cursor, to account for buffering)
         if split == "train":
             current_epoch = epoch
             if args.num_iterations > 0:
-                approx_progress = it / args.num_iterations
+                approx_progress = it / (args.num_iterations * grad_accum_steps)  # will be overridden by step-based progress
             else:
                 approx_progress = consumed / dataset_size
-            # Trigger last_step when we've consumed enough (instead of when cursor wraps)
-            if consumed >= dataset_size:
+            # Trigger last_step when we've consumed enough (dataset-driven, only when no num_iterations)
+            if args.num_iterations <= 0 and consumed >= dataset_size:
                 last_step = True
 
         # Build tensors
@@ -338,6 +342,9 @@ while True:
     flops_so_far = num_flops_per_token * args.total_batch_size * step
 
     # Synchronize last_step across all ranks to avoid hangs in the distributed setting
+    # Also enforce num_iterations-based stopping at the optimizer step level
+    if args.num_iterations > 0 and step >= args.num_iterations:
+        last_step = True
     if ddp:
         last_step_tensor = torch.tensor(last_step, dtype=torch.int32, device=device)
         dist.all_reduce(last_step_tensor, op=dist.ReduceOp.MAX)
@@ -438,7 +445,8 @@ while True:
         else:
             loss.backward()
         x, y = next(train_loader) # prefetch the next batch while the GPU is busy with forward/backward
-        progress = max(progress, approx_progress) # only increase progress monotonically
+        # Use step-based progress when num_iterations is set, otherwise data-driven
+        progress = step / args.num_iterations if args.num_iterations > 0 else max(progress, approx_progress)
     # step the optimizer
     lrm = get_lr_multiplier(progress)
     muon_momentum = get_muon_momentum(step)

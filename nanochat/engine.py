@@ -22,15 +22,18 @@ from nanochat.checkpoint_manager import load_model
 
 # -----------------------------------------------------------------------------
 # Calculator tool helpers
+_HAS_SIGALRM = hasattr(signal, 'SIGALRM')
+
 @contextmanager
 def timeout(duration, formula):
-    def timeout_handler(signum, frame):
-        raise Exception(f"'{formula}': timed out after {duration} seconds")
-
-    signal.signal(signal.SIGALRM, timeout_handler)
-    signal.alarm(duration)
+    if _HAS_SIGALRM:
+        def timeout_handler(signum, frame):
+            raise Exception(f"'{formula}': timed out after {duration} seconds")
+        signal.signal(signal.SIGALRM, timeout_handler)
+        signal.alarm(duration)
     yield
-    signal.alarm(0)
+    if _HAS_SIGALRM:
+        signal.alarm(0)
 
 def eval_with_timeout(formula, max_time=3):
     try:
@@ -39,8 +42,8 @@ def eval_with_timeout(formula, max_time=3):
                 warnings.simplefilter("ignore", SyntaxWarning)
                 return eval(formula, {"__builtins__": {}}, {})
     except Exception as e:
-        signal.alarm(0)
-        # print(f"Warning: Failed to eval {formula}, exception: {e}") # it's ok ignore wrong calculator usage
+        if _HAS_SIGALRM:
+            signal.alarm(0)
         return None
 
 def use_calculator(expr):
@@ -177,13 +180,8 @@ class Engine:
         """Same as generate, but does single prefill and then clones the KV cache."""
         assert isinstance(tokens, list) and isinstance(tokens[0], int), "expecting list of ints"
         device = self.model.get_device()
-        # NOTE: setting the dtype here and in this way is an ugly hack.
-        # Currently the repo assumes that cuda -> bfloat16 and everything else -> float32.
-        # We need to know the dtype here to call __init__ on KVCache and pre-allocate its tensors.
-        # As a quick hack, we're making generate() function inherit and know about this repo-wise assumption.
-        # I think there has to be a bigger refactor to deal with device/dtype tracking across the codebase.
-        # In particular, the KVCache should allocate its tensors lazily
-        dtype = torch.bfloat16 if device.type == "cuda" else torch.float32
+        # Use the model's own weight dtype for KV cache (handles fp32/bf16 models)
+        dtype = self.model.transformer.wte.weight.dtype
         rng = torch.Generator(device=device)
         rng.manual_seed(seed)
 
